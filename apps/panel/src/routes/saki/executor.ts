@@ -339,8 +339,9 @@ async function workspaceRootNames(instance: InstanceWithNode): Promise<Set<strin
 
 function diagnoseCommandForPath(instance: InstanceWithNode, targetPath: string): string | null {
   const ext = path.extname(targetPath).toLowerCase();
-  const quote = (value: string) => quoteAgentShellArgument(nodeLooksWindows(instance) ? "powershell" : "posix", value);
-  if (ext === ".py") return `python -m py_compile ${quote(targetPath)}`;
+  const windows = nodeLooksWindows(instance);
+  const quote = (value: string) => quoteAgentShellArgument(windows ? "powershell" : "posix", value);
+  if (ext === ".py") return `${windows ? "python" : "python3"} -m py_compile ${quote(targetPath)}`;
   if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return `node --check ${quote(targetPath)}`;
   if (ext === ".json") return `node -e ${quote("JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'))")} -- ${quote(targetPath)}`;
   return null;
@@ -355,7 +356,8 @@ async function detectDiagnoseCommand(instance: InstanceWithNode, targetPath: str
     const names = await workspaceRootNames(instance);
     if (names.has("tsconfig.json") || names.has("jsconfig.json")) return "npx tsc --noEmit --pretty false --incremental false";
     if (names.has("pyproject.toml") || names.has("requirements.txt") || names.has("setup.py")) {
-      return targetPath ? diagnoseCommandForPath(instance, targetPath) || "python -m compileall -q ." : "python -m compileall -q .";
+      const compileAll = `${nodeLooksWindows(instance) ? "python" : "python3"} -m compileall -q .`;
+      return targetPath ? diagnoseCommandForPath(instance, targetPath) || compileAll : compileAll;
     }
     if (names.has("Cargo.toml")) return "cargo check --quiet";
     if (names.has("go.mod")) return "go vet ./...";
@@ -2768,16 +2770,19 @@ export async function runPostEditDiagnostics(
   if (effectiveSakiAgentPermissionMode(runtime.input) === "plan") return skip("Diagnostics skipped in plan mode.");
   if (runtime.input.agentIntent === "review" || runtime.input.agentIntent === "diff") return skip("Diagnostics skipped in review mode.");
   if (!runtime.permissions.includes("terminal.input")) return skip("Diagnostics skipped: terminal input is not permitted.");
+  let instance: InstanceWithNode;
   let command: string | null;
   let call: ParsedToolCall;
+  let timeoutMs = 20000;
   try {
-    const instance = await resolveAgentInstance(runtime, args);
+    instance = await resolveAgentInstance(runtime, args);
     command = await detectDiagnoseCommand(instance, paths[0] ?? safeRelativePath(args.path));
     if (!command) return skip("No fast diagnostic command is available. No validation was run.");
     const risk = classifyCommandRisk(command, instance.workingDirectory, isPosixCommandPlatform(instance.node.os));
     if (risk.risk === "critical") return skip("Diagnostics skipped: command risk is critical.");
     const projectLevel = /tsc|cargo check|go vet|compileall/.test(command);
-    const commandArgs = { instanceId: instance.id, command, timeoutMs: projectLevel ? 60000 : 20000 };
+    timeoutMs = projectLevel ? 60000 : 20000;
+    const commandArgs = { instanceId: instance.id, command, timeoutMs };
     call = { name: "runCommand", args: commandArgs };
     runtime = await authorizeSakiTool(runtime, call, commandArgs);
     assertSakiPermissionModeAllowsTool(runtime, "runcommand", commandArgs);
@@ -2786,11 +2791,27 @@ export async function runPostEditDiagnostics(
     return skip(`Diagnostics skipped: ${error instanceof Error ? error.message : String(error)}`);
   }
   try {
-    const action = await executeSakiAgentTool(runtime, call);
+    let activeCommand = command;
+    let action = await executeSakiAgentTool(runtime, call);
+    if (!action.ok && /^python3?\s+-m\s+(?:py_compile|compileall)\b/.test(activeCommand)
+      && /exitCode=127\b|command not found|is not recognized/i.test(action.observation)) {
+      const fallbackCommand = activeCommand.startsWith("python3 ")
+        ? `python ${activeCommand.slice("python3 ".length)}`
+        : `python3 ${activeCommand.slice("python ".length)}`;
+      const fallbackArgs = { instanceId: instance.id, command: fallbackCommand, timeoutMs };
+      const fallbackCall: ParsedToolCall = { name: "runCommand", args: fallbackArgs };
+      const fallbackRisk = classifyCommandRisk(fallbackCommand, instance.workingDirectory, isPosixCommandPlatform(instance.node.os));
+      if (fallbackRisk.risk !== "critical" && !shouldRequestSakiApproval(runtime, "runcommand", fallbackArgs)) {
+        const fallbackRuntime = await authorizeSakiTool(runtime, fallbackCall, fallbackArgs);
+        assertSakiPermissionModeAllowsTool(fallbackRuntime, "runcommand", fallbackArgs);
+        action = await executeSakiAgentTool(fallbackRuntime, fallbackCall);
+        activeCommand = fallbackCommand;
+      }
+    }
     return {
       ok: action.ok,
-      command,
-      observation: formatDiagnosticObservation(command, action.ok ? 0 : null, action.observation),
+      command: activeCommand,
+      observation: formatDiagnosticObservation(activeCommand, action.ok ? 0 : null, action.observation),
       ran: action.status === "completed" || action.status === "failed",
       action
     };

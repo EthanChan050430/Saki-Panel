@@ -534,6 +534,10 @@ export function stripThinking(text: string): string {
   return text.replace(closedThinkingBlockPattern(), "").trim();
 }
 
+export function stripThinkingPreserveTail(text: string): string {
+  return text.replace(closedThinkingBlockPattern(), "").trimStart();
+}
+
 /**
  * DSML / special-token tool-call wrappers. Models emit several glyphs:
  *   <|DSML|function_calls> <|DSML|invoke name="runCommand"> ...
@@ -576,15 +580,12 @@ export function toolCallMarkupStartIndex(text: string): number {
   const lower = text.toLowerCase();
   let stopIndex = -1;
   const stringPatterns = [
-    "```json",
     '{"tool_calls"',
     '{"toolcalls"',
     "<tool_call",
     "<tool_calls",
-    "<command",
-    "<invoke",
-    "<function",
-    "<action",
+    "<function_calls",
+    "<invoke ",
     "<|dsml",
     "< |dsml",
     "<||dsml",
@@ -598,6 +599,8 @@ export function toolCallMarkupStartIndex(text: string): number {
     const index = lower.indexOf(pattern.toLowerCase());
     if (index !== -1 && (stopIndex === -1 || index < stopIndex)) stopIndex = index;
   }
+  const namedXmlTool = text.search(/<(?:command|function|action|call|tool)\s+name=["'][^"']+["']|<function\s*=/i);
+  if (namedXmlTool !== -1 && (stopIndex === -1 || namedXmlTool < stopIndex)) stopIndex = namedXmlTool;
   const dsml = dsmlMarkupStartIndex(text);
   if (dsml !== -1 && (stopIndex === -1 || dsml < stopIndex)) stopIndex = dsml;
   const harmonyTool = text.search(/<\|channel\|>[^\n]*\bto=/i);
@@ -680,6 +683,7 @@ export interface SakiAgentRuntime {
   priorSession?: SakiSessionAgentMemory;
   workspaceFileReads?: Map<string, import("./workspace-file-recall.js").SakiWorkspaceFileObservation>;
   reusedFileReads?: Set<string>;
+  stableToolNames?: string[];
   agentSystemPrompt?: string;
   externalReadPerformed?: boolean;
   codingPlan?: SakiCodingPlan;
@@ -698,6 +702,7 @@ export interface SakiAgentResumeState {
   turnMessages?: import("./agent-messages.js").SakiAgentTurnMessage[];
   readOnlyToolCache?: Array<[string, SakiAgentAction]>;
   workspaceFileReads?: import("./workspace-file-recall.js").SakiWorkspaceFileObservation[];
+  advertisedToolNames?: string[];
   transcriptKey?: string;
   uncertainToolSignatures?: string[];
   editRequested?: boolean;

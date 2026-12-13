@@ -1,3 +1,5 @@
+import { getContextWindowSize } from "../../tokenizer.js";
+
 // Zero means no fixed budget; completion, cancellation and stuck guards still stop a run.
 function configuredBudget(name: string): number {
   const raw = process.env[name]?.trim();
@@ -11,9 +13,20 @@ function configuredBudget(name: string): number {
 
 export const maxAgentLoops = 0;
 export const agentContinuationCheckpointLoops = 100;
+const maxDefaultWorkingContextTokens = 160_000;
+const defaultLocalContextWindowTokens = 32_000;
 
-export function agentContextWindowTokens(): number {
-  return configuredBudget("SAKI_AGENT_CONTEXT_WINDOW_TOKENS") || 32000;
+export function agentContextWindowTokens(modelId?: string, provider?: string): number {
+  const configured = configuredBudget("SAKI_AGENT_CONTEXT_WINDOW_TOKENS");
+  if (configured > 0) return configured;
+  const normalizedProvider = (provider ?? "").trim().toLowerCase();
+  if (normalizedProvider === "ollama" || normalizedProvider === "lmstudio") {
+    return defaultLocalContextWindowTokens;
+  }
+  if (modelId?.trim()) {
+    return Math.min(getContextWindowSize(modelId), maxDefaultWorkingContextTokens);
+  }
+  return 128_000;
 }
 
 export function agentRunBudgets(requestedMaxLoops?: number) {

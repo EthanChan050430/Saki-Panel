@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Prisma } from "@prisma/client";
 import { classifyCommandRisk, findDangerousCommandReason, isPosixCommandPlatform } from "../../security.js";
-import { narrowCodingAdvertisedNames } from "./coding-harness.js";
+import { narrowCodingAdvertisedNames, needsInstanceOpsTools } from "./coding-harness.js";
 import { classifyWorkspaceCommand } from "./guarded-workspace-read.js";
-import { prefersStableAgentTools, sakiModelProfile } from "./model-profile.js";
+import { sakiModelProfile } from "./model-profile.js";
 import { requiredSakiToolPermissions, sakiHostExecutionTools, sakiIsolatedCommandTools, supportsSakiWorkspaceIsolation } from "./resource-policy.js";
 import { parseWorkspacePatch } from "./patch.js";
 import { selectedWorkspaceTarget } from "./selected-workspaces.js";
@@ -325,7 +325,7 @@ export function toolSchemasForRuntime(runtime: SakiAgentRuntime): SakiToolSchema
     if (!access) return true;
     const name = normalizedAgentToolName(schema.name);
     if (!access.isSuperAdmin && sakiHostExecutionTools.has(name)
-      && !(sakiIsolatedCommandTools.has(name) && supportsSakiWorkspaceIsolation(runtime.context.instance?.node.os))) return false;
+      && !(sakiIsolatedCommandTools.has(name) && supportsSakiWorkspaceIsolation(runtime.context.instance?.node?.os))) return false;
     if (name === "instanceaction") return (["instance.start", "instance.stop", "instance.restart", "instance.kill"] as const).some((permission) => access.permissions.includes(permission));
     const required = requiredSakiToolPermissions(name);
     const properties = schema.parameters.properties as Record<string, unknown> | undefined;
@@ -363,13 +363,15 @@ function advertisedToolSchemasForRuntime(runtime: SakiAgentRuntime): SakiToolSch
     return research;
   }
 
-  // Calling an already-advertised core tool is not a new task requirement.
-  // In particular, describeInstance/createShell must not silently expand the
-  // schema prefix on every DeepSeek/GLM tool round. Explicit task hints and
-  // non-core tools still discover their groups; ACL filtering runs each time.
-  const usedToolNames = prefersStableAgentTools(runtime.config.provider, runtime.config.model)
-    ? (runtime.usedToolNames ?? []).filter((used) => !sakiCoreToolNames.some((name) => name === canonicalToolSchema(used)?.name))
-    : runtime.usedToolNames ?? [];
+  // Calling an already-advertised core tool is not a new task requirement and
+  // must never silently expand the advertised tool prefix mid-run (which would
+  // invalidate prompt caches across all providers). Non-core tools and explicit
+  // task hints still discover their groups; ACL filtering runs on every call.
+  const coreToolSet = new Set<string>(sakiCoreToolNames);
+  const usedToolNames = (runtime.usedToolNames ?? []).filter((used) => {
+    const canonical = canonicalToolSchema(used)?.name;
+    return !canonical || !coreToolSet.has(canonical);
+  });
   const hint = [
     runtime.input.message,
     runtime.input.contextTitle,
@@ -378,6 +380,69 @@ function advertisedToolSchemasForRuntime(runtime: SakiAgentRuntime): SakiToolSch
   ]
     .filter(Boolean)
     .join("\n");
+
+  const stableReplayAllowed = Boolean(runtime.stableToolNames?.length)
+    && runtime.kind !== "watch"
+    && runtime.input.agentIntent !== "review"
+    && runtime.input.agentIntent !== "diff";
+  if (stableReplayAllowed) {
+    // Start from the exact prior advertised tool set & order so follow-ups like
+    // "继续" after a narrowed coding turn produce a byte-identical tools[]
+    // prefix and hit cross-turn replay + KV prompt cache. Still allow newly
+    // requested tool groups or ops/web/video tools when the follow-up shifts
+    // intent, and always enforce feature flags, plan mode, and ACL filtering.
+    const names = new Set<string>();
+    for (const stableName of runtime.stableToolNames!) {
+      const canonical = canonicalToolSchema(stableName)?.name;
+      if (canonical) names.add(canonical);
+    }
+    for (const group of Object.values(sakiToolGroups)) {
+      const usedInGroup = usedToolNames.some((used) => {
+        const canonical = canonicalToolSchema(used)?.name;
+        return Boolean(canonical && group.names.includes(canonical));
+      });
+      if (usedInGroup || group.hint.test(hint)) {
+        for (const name of group.names) names.add(name);
+      }
+    }
+    if (needsInstanceOpsTools(hint)) {
+      names.add("describeInstance");
+      names.add("instanceAction");
+      names.add("instanceLogs");
+    }
+    if (runtime.config.searchEnabled && /searchweb|browse|联网|查一下网上|search the web/i.test(hint)) {
+      names.add("searchWeb");
+      names.add("browse");
+    }
+    if (runtime.config.videoGen?.enabled && /generateVideo|\bvideo\b|视频/i.test(hint)) {
+      names.add("generateVideo");
+    }
+    if (!runtime.config.searchEnabled) {
+      names.delete("searchWeb");
+      names.delete("browse");
+      names.delete("crawl");
+      names.delete("researchWeb");
+    }
+    if (!runtime.config.imageGen?.enabled) {
+      names.delete("generateImage");
+    }
+    if (!runtime.config.mcpEnabled) {
+      names.delete("listMcpTools");
+      names.delete("callMcpTool");
+    }
+    const permissionMode = effectiveSakiAgentPermissionMode(runtime.input);
+    if (permissionMode === "plan") {
+      for (const blocked of sakiPlanBlockedToolNames) {
+        const canonical = canonicalToolSchema(blocked)?.name;
+        if (canonical && canonical !== "runCommand") names.delete(canonical);
+      }
+      for (const auto of sakiAutoAcceptedFileToolNames) {
+        const canonical = canonicalToolSchema(auto)?.name;
+        if (canonical) names.delete(canonical);
+      }
+    }
+    return schemasNamed(names);
+  }
 
   const names = new Set<string>(sakiCoreToolNames);
   if (runtime.config.searchEnabled) {
@@ -414,7 +479,7 @@ function advertisedToolSchemasForRuntime(runtime: SakiAgentRuntime): SakiToolSch
     names.delete("callMcpTool");
   }
 
-  const narrowed = new Set(narrowCodingAdvertisedNames(names, hint, runtime));
+  const narrowed = new Set(narrowCodingAdvertisedNames(names, hint, { ...runtime, usedToolNames }));
   if (names.has("generateVideo") && runtime.input.agentIntent !== "review" && runtime.input.agentIntent !== "diff"
     && /generateVideo|\bvideo\b|视频/i.test(hint)) narrowed.add("generateVideo");
   names.clear();

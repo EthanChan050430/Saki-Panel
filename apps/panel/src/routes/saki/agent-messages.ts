@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { isAgentChecklistTool } from "./agent-tool-guard.js";
+import path from "node:path";
+import { agentFileReadWindow, isAgentChecklistTool } from "./agent-tool-guard.js";
+import { progressPrefaceFromMessages } from "./coding-harness.js";
 import type { SakiChatRequest, SakiConfigResponse, SakiInputAttachment } from "@webops/shared";
 import { currentAgentTurnConversation, currentAgentToolImages } from "./agent-turn-context.js";
 export { withAgentTurnConversation, currentAgentTurnConversation } from "./agent-turn-context.js";
@@ -354,10 +356,30 @@ ${JSON.stringify(advertisedSakiToolSchemas().map(({ name, description, parameter
   return buildDirectMessages(input, prompt, `${buildDirectSystemPrompt(config)}\n\n${toolInstructions}`);
 }
 
+function normalizedEvidenceFilePath(value: string): string {
+  return path.posix.normalize(value.replace(/\\/g, "/")).replace(/\/$/, "");
+}
+
+function toolCallInstanceScope(messages: readonly SakiAgentTurnMessage[], toolCallId?: string): string {
+  if (!toolCallId) return "";
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (message.role !== "assistant" || !message.toolCalls?.length) continue;
+    for (const call of message.toolCalls) {
+      if (call.id === toolCallId) {
+        const args = Array.isArray(call.args) ? {} : call.args;
+        return typeof args?.instanceId === "string" ? args.instanceId : "";
+      }
+    }
+  }
+  return "";
+}
+
 export function appendAgentToolObservation(messages: SakiAgentTurnMessage[], message: SakiAgentTurnMessage, cacheHit = false): void {
   if (cacheHit && message.role === "tool" && message.content.length > 256) {
+    const toolLower = message.name?.toLowerCase();
     const source = messages.find((previous) => previous.role === "tool" && previous.toolCallId
-      && !previous.toolResultReference && previous.name?.toLowerCase() === message.name?.toLowerCase()
+      && !previous.toolResultReference && previous.name?.toLowerCase() === toolLower
       && previous.content === message.content);
     if (source?.toolCallId) {
       const resultNumber = messages.slice(0, messages.indexOf(source) + 1).filter((previous) => previous.role === "tool").length;
@@ -367,11 +389,39 @@ export function appendAgentToolObservation(messages: SakiAgentTurnMessage[], mes
         return;
       }
     }
+    if (toolLower === "readfile") {
+      const currentWindow = agentFileReadWindow(message.content);
+      if (currentWindow) {
+        const targetPath = normalizedEvidenceFilePath(currentWindow.path);
+        const targetScope = toolCallInstanceScope(messages, message.toolCallId);
+        const currentEnd = currentWindow.start + currentWindow.lines.length - 1;
+        const superset = messages.find((previous) => {
+          if (previous.role !== "tool" || !previous.toolCallId || previous.toolResultReference) return false;
+          if (previous.name?.toLowerCase() !== "readfile") return false;
+          if (toolCallInstanceScope(messages, previous.toolCallId) !== targetScope) return false;
+          const prevWindow = agentFileReadWindow(previous.content);
+          if (!prevWindow || prevWindow.total !== currentWindow.total) return false;
+          if (normalizedEvidenceFilePath(prevWindow.path) !== targetPath) return false;
+          const prevEnd = prevWindow.start + prevWindow.lines.length - 1;
+          if (prevWindow.start > currentWindow.start || prevEnd < currentEnd) return false;
+          const offset = currentWindow.start - prevWindow.start;
+          return currentWindow.lines.every((line, idx) => prevWindow.lines[offset + idx] === line);
+        });
+        if (superset?.toolCallId) {
+          const resultNumber = messages.slice(0, messages.indexOf(superset) + 1).filter((previous) => previous.role === "tool").length;
+          const content = `Cached result unchanged. Lines ${currentWindow.start}-${currentEnd} of ${currentWindow.path} are already visible in tool result #${resultNumber} above (${superset.name}, call ${superset.toolCallId}).`;
+          if (content.length < message.content.length) {
+            messages.push({ ...message, content, toolResultReference: superset.toolCallId });
+            return;
+          }
+        }
+      }
+    }
   }
   messages.push(message);
 }
 
-const internalScratchpadNotePattern = /^(?:\[(?:Compacted execution history|No new evidence this turn|No progress|Repeated investigation|Repeated observation|Recover from repeated (?:file reads|investigation)|Self-Healing (?:Alert|Guidance)|Diagnostics|Completion check|Long task continuation|Output truncated|Loop breaker|Context overflow recovery|Provider retry)\b|Assistant visible note:|System correction:|If the error is caused by missing permission, blocked safety policy, or missing active instance)/;
+const internalScratchpadNotePattern = /^(?:\[(?:Compacted execution history|No new evidence this turn|No progress|Repeated investigation|Repeated observation|Recover from repeated (?:file reads|investigation)|Self-Healing (?:Alert|Guidance)|Diagnostics|Completion check|Long task continuation|Task continuation|Output truncated|Loop breaker|Context overflow recovery|Provider retry)\b|Assistant visible note:|System correction:|If the error is caused by missing permission, blocked safety policy, or missing active instance|Do not retry or bypass a missing permission, blocked safety policy, or missing active instance)/;
 
 function isInternalAgentScratchpadNote(content: string): boolean {
   return internalScratchpadNotePattern.test(content.trim());
@@ -407,6 +457,10 @@ export function compactAgentTurnMessages(messages: SakiAgentTurnMessage[], maxCh
   const budget = Math.max(0, Math.floor(maxChars));
   if (agentHistorySize(messages) <= budget) return messages;
   if (!budget) return [];
+  // Leave generous growth headroom (~35%) after compaction so subsequent turns
+  // append cleanly and keep the prompt-cache prefix stable instead of thrashing
+  // compaction on every single tool call.
+  const targetBudget = Math.max(400, Math.floor(budget * 0.65));
   const observations = new Map(messages.filter(message => message.role === "tool" && !message.toolResultReference)
     .map(message => [message.toolCallId, message.content]));
   const groups: SakiAgentTurnMessage[][] = [];
@@ -423,47 +477,106 @@ export function compactAgentTurnMessages(messages: SakiAgentTurnMessage[], maxCh
     } : message);
   }
 
-  const userTurns = groups.filter(group => group[0]!.role === "user" && !isInternalAgentScratchpadNote(group[0]!.content));
+  const isUserGoalGroup = (group: SakiAgentTurnMessage[]): boolean =>
+    group.length === 1 && group[0]!.role === "user" && !isInternalAgentScratchpadNote(group[0]!.content);
+  const isAskUserGroup = (group: SakiAgentTurnMessage[]): boolean =>
+    group.some(message => message.name?.toLowerCase() === "askuser")
+    || Boolean(group[0]?.toolCalls?.some(call => call.name.toLowerCase() === "askuser"));
+  const isUnconfirmedGroup = (group: SakiAgentTurnMessage[]): boolean => {
+    const lead = group[0];
+    if (!lead || lead.role !== "assistant" || !lead.toolCalls?.length) return false;
+    const ids = new Set(group.slice(1).map(message => message.toolCallId));
+    return lead.toolCalls.some(call => !call.id || !ids.has(call.id));
+  };
+
+  const userTurns = groups.filter(isUserGoalGroup);
   const originalGoal = userTurns[0];
   const currentGoal = userTurns.at(-1);
   const compactedGoal = (group: SakiAgentTurnMessage[], limit: number): SakiAgentTurnMessage => {
-    const { content, images } = group[0]!;
+    const message = group[0]!;
+    if (agentHistorySize(group) <= limit) return message;
+    const { content, images } = message;
     const keptImages = images?.slice(-Math.floor(Math.max(0, limit - 1000) / 2000)).slice(-2) ?? [];
     const keep = Math.floor(Math.max(0, limit - 1000) / 2000) ? keptImages : [];
     return { role: "user", content: agentHistoryExcerpt(content, Math.max(0, limit - keep.length * 2000)),
       ...(keep.length ? { images: keep } : {}) };
   };
 
-  // Reserve space for the active request and oldest goal. Context between them
-  // can be summarized, including earlier user turns. Full chat history stays saved.
-  const protectedMessages = new Map<SakiAgentTurnMessage[], SakiAgentTurnMessage>();
-  if (currentGoal) protectedMessages.set(currentGoal, compactedGoal(currentGoal, Math.floor(budget * 0.6)));
-  if (originalGoal && originalGoal !== currentGoal) {
-    protectedMessages.set(originalGoal, compactedGoal(originalGoal, Math.floor(budget * 0.15)));
+  // Protect original goal, current goal, askUser answers, and unconfirmed tool
+  // calls unconditionally; also preserve intermediate user turns from most
+  // recent backward while they fit within a bounded share of the budget so
+  // very long multi-turn conversations still compact under overflow limits.
+  const protectedGroups = new Map<SakiAgentTurnMessage[], SakiAgentTurnMessage[]>();
+  const singleGoalCap = Math.max(Math.min(budget, 4000), Math.floor(budget * 0.6));
+  const extraUserCap = Math.max(Math.min(budget, 2500), Math.floor(budget * 0.25));
+  for (const group of groups) {
+    if (group === originalGoal || group === currentGoal) {
+      const cap = group === currentGoal ? singleGoalCap : extraUserCap;
+      protectedGroups.set(group, [compactedGoal(group, cap)]);
+    } else if (isAskUserGroup(group) || isUnconfirmedGroup(group)) {
+      protectedGroups.set(group, group);
+    }
   }
-  const summaryLimit = Math.min(7500, Math.floor(budget * 0.2));
-  let remaining = budget - summaryLimit - agentHistorySize([...protectedMessages.values()]);
-  const keepGroups = new Set<SakiAgentTurnMessage[]>();
-  const preserveTailStart = Math.max(0, groups.length - 20);
-  for (let index = groups.length - 1; index >= preserveTailStart; index--) {
+  let protectedUserSize = [...protectedGroups.entries()]
+    .filter(([group]) => isUserGoalGroup(group))
+    .reduce((sum, [, kept]) => sum + agentHistorySize(kept), 0);
+  const intermediateUserCeiling = Math.max(extraUserCap, Math.floor(budget * 0.7));
+  for (let index = groups.length - 1; index >= 0; index--) {
     const group = groups[index]!;
-    if (protectedMessages.has(group)) continue;
+    if (protectedGroups.has(group) || !isUserGoalGroup(group)) continue;
+    const kept = [compactedGoal(group, extraUserCap)];
+    const size = agentHistorySize(kept);
+    if (protectedUserSize + size > intermediateUserCeiling) continue;
+    protectedGroups.set(group, kept);
+    protectedUserSize += size;
+  }
+
+  const protectedSize = [...protectedGroups.values()].reduce((sum, group) => sum + agentHistorySize(group), 0);
+  const summaryLimit = Math.min(16000, Math.max(400, Math.floor(targetBudget * 0.2)));
+  let remaining = Math.max(0, targetBudget - summaryLimit - protectedSize);
+  const keepGroups = new Map<SakiAgentTurnMessage[], SakiAgentTurnMessage[]>();
+
+  // Preserve a contiguous recent suffix within targetBudget (no arbitrary
+  // 20-group cap, and break on the first group that does not fit so recent
+  // working context stays coherent without chronological holes).
+  for (let index = groups.length - 1; index >= 0; index--) {
+    const group = groups[index]!;
+    if (protectedGroups.has(group)) continue;
     const lead = group[0]!;
     if (lead.role === "user" && /^\[Compacted execution history/.test(lead.content)) continue;
-    const ids = new Set(group.slice(1).map(message => message.toolCallId));
-    if (lead.toolCalls?.some(call => !call.id || !ids.has(call.id))) continue;
     const size = agentHistorySize(group);
-    if (size > remaining) continue;
-    keepGroups.add(group);
-    remaining -= size;
+    if (size <= remaining) {
+      keepGroups.set(group, group);
+      remaining -= size;
+      continue;
+    }
+    // Always try to keep the single most recent tool group by excerpting its
+    // tool outputs if it alone exceeds remaining headroom, rather than dropping
+    // the observation the model just received.
+    if (keepGroups.size === 0 && lead.role === "assistant" && group.length > 1) {
+      const toolMessages = group.slice(1).filter(message => message.role === "tool" && message.content.length > 600);
+      const allowance = Math.max(remaining, Math.floor((budget - protectedSize - summaryLimit) * 0.7));
+      const fixed = size - toolMessages.reduce((sum, message) => sum + message.content.length, 0);
+      if (toolMessages.length && allowance > fixed + toolMessages.length * 400) {
+        const perTool = Math.max(400, Math.floor((allowance - fixed) / toolMessages.length));
+        const excerpted = group.map(message =>
+          message.role === "tool" && message.content.length > perTool
+            ? { ...message, content: agentHistoryExcerpt(message.content, perTool) }
+            : message
+        );
+        keepGroups.set(group, excerpted);
+        remaining = Math.max(0, remaining - agentHistorySize(excerpted));
+      }
+    }
+    break;
   }
 
   const summaryLines: string[] = [];
   for (const group of groups) {
-    if (keepGroups.has(group) || protectedMessages.has(group)) continue;
+    if (keepGroups.has(group) || protectedGroups.has(group)) continue;
     for (const message of group) {
       if (message.role === "tool") {
-        if (!message.name || !isAgentChecklistTool(message.name)) summaryLines.push(`Result ${message.name ?? "tool"}: ${agentHistoryExcerpt(message.content, 420)}`);
+        if (!message.name || !isAgentChecklistTool(message.name)) summaryLines.push(`Result ${message.name ?? "tool"}: ${agentHistoryExcerpt(message.content, 520)}`);
         continue;
       }
       if (message.role === "user" && isInternalAgentScratchpadNote(message.content)) {
@@ -474,21 +587,34 @@ export function compactAgentTurnMessages(messages: SakiAgentTurnMessage[], maxCh
       for (const call of message.toolCalls ?? []) {
         if (isAgentChecklistTool(call.name)) continue;
         const args = Array.isArray(call.args) ? {} : call.args;
-        const paths = Object.fromEntries(Object.entries(args ?? {}).filter(([key]) => /path|query|command|symbol|instanceId/i.test(key)));
+        const paths = Object.fromEntries(Object.entries(args ?? {}).filter(([key]) => /path|query|command|symbol|instanceId|startLine|lineCount/i.test(key)));
         summaryLines.push(`${call.name} ${agentHistoryExcerpt(JSON.stringify(paths), 300)}`);
       }
     }
   }
 
-  const summary = summaryLines.length && summaryLimit > 150 ? {
-    role: "user" as const,
-    content: agentHistoryExcerpt(`[Compacted execution history — continue from verified results]\n${summaryLines.join("\n").slice(-summaryLimit)}`, summaryLimit)
-  } : undefined;
+  const progressPreface = summaryLines.length
+    ? progressPrefaceFromMessages(messages, originalGoal?.[0]?.content ?? "")
+    : "";
+  let summary: SakiAgentTurnMessage | undefined;
+  if (summaryLines.length && summaryLimit > 150) {
+    const header = "[Compacted execution history — continue from verified results]\n";
+    const bodyBudget = Math.max(0, summaryLimit - header.length);
+    const prefaceBlock = progressPreface
+      ? `${agentHistoryExcerpt(progressPreface, Math.floor(bodyBudget * 0.45))}\n`
+      : "";
+    const linesBudget = Math.max(0, bodyBudget - prefaceBlock.length);
+    const rawLines = summaryLines.join("\n");
+    const keptLines = rawLines.length > linesBudget ? rawLines.slice(-linesBudget) : rawLines;
+    summary = {
+      role: "user" as const,
+      content: agentHistoryExcerpt(`${header}${prefaceBlock}${keptLines}`, summaryLimit)
+    };
+  }
   const result: SakiAgentTurnMessage[] = [];
   for (const group of groups) {
-    const goal = protectedMessages.get(group);
-    if (goal) result.push(goal);
-    else if (keepGroups.has(group)) result.push(...group);
+    const kept = protectedGroups.get(group) ?? keepGroups.get(group);
+    if (kept) result.push(...kept);
     if (group === originalGoal && summary) result.push(summary);
   }
   if (!originalGoal && summary) result.unshift(summary);

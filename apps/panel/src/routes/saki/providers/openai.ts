@@ -12,6 +12,7 @@ import {
   RouteError,
   extractReasoningFromStreamPayload,
   stripThinking,
+  stripThinkingPreserveTail,
   trimString
 } from "../types.js";
 import { normalizeStructuredToolCall, openAiToolSchemas, parseJsonMaybe, toolSchemasForRuntime, withAdvertisedSakiToolSchemas } from "../tools.js";
@@ -328,7 +329,7 @@ export async function callOpenAiCompatibleAgentTurnStream(
     }
   );
   flushStreamingTextState(state, onDelta, onThinking);
-  const content = stripThinking(state.raw);
+  const content = truncated ? stripThinkingPreserveTail(state.raw) : stripThinking(state.raw);
   const toolCalls = toolAccumulator.toParsedToolCalls();
   return withTurnUsage(
     {

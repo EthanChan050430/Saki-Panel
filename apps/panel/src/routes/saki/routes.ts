@@ -41,6 +41,7 @@ import { readSakiGeneratedImage } from "./generated-images.js";
 import { openSakiGeneratedVideo } from "./generated-videos.js";
 import { detectSakiImageModels } from "./image-models.js";
 import { detectSakiVideoModels } from "./video-models.js";
+import { hasOpenAgentToolCalls } from "./agent-messages.js";
 import { emitAgentFinalText, runSakiAgent } from "./loop.js";
 import { buildChatModeSystemPrompt } from "./prompt.js";
 import { assertUserHasSpendablePoints, recordAgentTokenUsage } from "../../points.js";
@@ -186,7 +187,17 @@ async function startSakiTaskUnlocked(request: FastifyRequest, prepared: Awaited<
   }
   if (modelInput.resumeTaskId && memory?.resumeState.taskId !== modelInput.resumeTaskId) throw new RouteError("该任务的恢复记录已失效，无法安全重试。请重新描述任务。", 409);
   const config = withRequestedSakiModel(await readEffectiveSakiConfig(), modelInput);
-  const resume = continuation ? memory?.resumeState : undefined;
+  // Only resume an interrupted/incomplete task or an explicit Retry/compact.
+  // When the previous turn already finished cleanly (transcriptKey recorded and
+  // no open tool calls), a short follow-up like "继续" should go through the
+  // normal priorSession replay path so it appends a real user turn, preserves
+  // the cached prefix, and avoids duplicating prior actions or stalling.
+  const priorCompleted = Boolean(memory?.resumeState.transcriptKey)
+    && !hasOpenAgentToolCalls(memory?.resumeState.turnMessages ?? []);
+  const shouldResume = Boolean(modelInput.resumeTaskId)
+    || modelInput.agentIntent === "compact"
+    || (continuation && !priorCompleted);
+  const resume = shouldResume ? memory?.resumeState : undefined;
   const effectiveModelInput = resume && !modelInput.conversationId && targetConversationId ? { ...modelInput, conversationId: targetConversationId } : modelInput;
   const input = resume ? (() => {
     const { userMessageId: _u, assistantMessageId: _a, clientRequestId: _c, resumeTaskId: _r, ...resumeInput } = resume.input;

@@ -10,6 +10,7 @@ import {
   pushStreamingTextDelta,
   RouteError,
   stripThinking,
+  stripThinkingPreserveTail,
   trimString
 } from "../types.js";
 import { anthropicToolSchemas, normalizeStructuredToolCall, parseJsonMaybe, toolSchemasForRuntime, withAdvertisedSakiToolSchemas } from "../tools.js";
@@ -50,7 +51,10 @@ function anthropicRequestBody(model: string, rest: Record<string, unknown>, reas
       ...rest
     };
   }
-  if (!anthropicSupportsThinking(model)) return { model, max_tokens: 4096, ...rest };
+  if (!anthropicSupportsThinking(model)) {
+    const defaultMaxTokens = /claude-(?:3-[57]|3\.[57]|4|sonnet-4|opus-4|haiku-4)/i.test(model) ? 8192 : 4096;
+    return { model, max_tokens: defaultMaxTokens, ...rest };
+  }
   const budget = sakiReasoningBudgetTokens(effort, "claude") ?? 4096;
   return {
     model,
@@ -332,7 +336,7 @@ export async function callAnthropicAgentTurnStream(
     }
   );
   flushStreamingTextState(state, onDelta, onThinking);
-  const content = stripThinking(state.raw);
+  const content = truncated ? stripThinkingPreserveTail(state.raw) : stripThinking(state.raw);
   const toolCalls = toolAccumulator.toParsedToolCalls();
   const thinkingBlocks = thinkingAccumulator.toBlocks();
   return withTurnUsage(

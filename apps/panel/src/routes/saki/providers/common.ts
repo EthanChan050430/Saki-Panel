@@ -342,7 +342,7 @@ export async function streamPromptAgentTurnWithFilteredDelta(
     const rest = accumulated.slice(forwardedIndex);
     if (findAgentStreamStopIndex(rest) === -1 && findAgentStreamStopIndex(stripDsmlWrappers(rest)) === -1 && !looksLikeDsmlMarkup(rest) && !looksLikeSpecialToolToken(rest)) {
       const tail = stripDsmlWrappers(stripThinking(rest));
-      if (tail && !/<(?:tool_call|tool_calls|function_calls|command|invoke|function|action|call|calls)\b/i.test(tail) && !/"?tool_calls"?\s*:/i.test(tail)) {
+      if (tail && !/<(?:tool_call|tool_calls|function_calls)\b|<(?:invoke|command|function|action|call|tool)\s+name=/i.test(tail) && !/\{\s*"(?:tool_calls|toolCalls)"\s*:/i.test(tail)) {
         onDelta(copyText(tail));
         forwardedIndex = accumulated.length;
       }

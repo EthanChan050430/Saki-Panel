@@ -161,37 +161,33 @@ export interface TokenBudget {
   available: number;
 }
 
-const defaultContextWindowSizes: Record<string, number> = {
-  "gpt-4": 8192,
-  "gpt-4-32k": 32768,
-  "gpt-4-turbo": 128000,
-  "gpt-4o": 128000,
-  "gpt-4o-mini": 128000,
-  "gpt-3.5-turbo": 16385,
-  "o1": 200000,
-  "o1-mini": 128000,
-  "o3-mini": 200000,
-  "claude-3-opus": 200000,
-  "claude-3-sonnet": 200000,
-  "claude-3-haiku": 200000,
-  "claude-3.5-sonnet": 200000,
-  "claude-4-sonnet": 200000,
-  "deepseek-chat": 65536,
-  "deepseek-reasoner": 65536,
-  "qwen-max": 32768,
-  "qwen-plus": 131072,
-  "qwen-turbo": 131072,
-  "gemini-pro": 32768,
-  "gemini-1.5-pro": 2097152,
-  "gemini-2.0-flash": 1048576,
-};
+const defaultContextWindowRules: ReadonlyArray<readonly [RegExp, number]> = [
+  [/\bgemini-(?:2|3|1\.5)\b/i, 1_000_000],
+  [/\bgpt-5(?:\.\d+)?(?:[-.]|$)/i, 200_000],
+  [/\b(?:o3|o4)(?:[-.]|$)/i, 200_000],
+  [/\bo1-mini\b/i, 128_000],
+  [/\bo1(?:[-.]|$)/i, 200_000],
+  [/\bclaude-(?:4|3\.[57]|3-[57]|sonnet-4|opus-4|haiku-4|3-opus|3-sonnet|3-haiku)/i, 200_000],
+  [/\bgpt-4(?:\.[15]|o|-turbo)/i, 128_000],
+  [/\bgpt-4-32k\b/i, 32_768],
+  [/\bgpt-4(?:-\d{4})?$/i, 8_192],
+  [/\bgpt-3\.5/i, 16_385],
+  [/\bdeepseek-(?:chat|reasoner|v3|r1)/i, 128_000],
+  [/\bdeepseek-v2/i, 65_536],
+  [/\bglm-(?:5|4\.[5-9])/i, 128_000],
+  [/\bqwen(?:3|2\.5|-plus|-turbo|-coder)/i, 128_000],
+  [/\bqwen-max\b/i, 32_768],
+  [/\b(?:kimi|moonshot|doubao-seed|doubao-1\.5)/i, 128_000],
+  [/\bgemini-pro\b/i, 32_768],
+];
 
 export function getContextWindowSize(modelId: string): number {
-  const lower = modelId.toLowerCase();
-  for (const [key, size] of Object.entries(defaultContextWindowSizes)) {
-    if (lower.includes(key.toLowerCase())) return size;
+  const normalized = (modelId ?? "").trim();
+  if (!normalized) return 128_000;
+  for (const [pattern, size] of defaultContextWindowRules) {
+    if (pattern.test(normalized)) return size;
   }
-  return 128000;
+  return 128_000;
 }
 
 export function calculateTokenBudget(

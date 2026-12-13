@@ -20,7 +20,7 @@ export interface SakiWorkspaceFileObservation {
   observation: string;
 }
 
-const maxSavedWindows = 24;
+const maxSavedWindows = 48;
 const maxRecallWindows = 4;
 const maxWindowChars = 24_800;
 const recallMaxAgeMs = 24 * 60 * 60 * 1000;

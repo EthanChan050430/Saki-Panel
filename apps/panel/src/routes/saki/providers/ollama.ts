@@ -13,6 +13,7 @@ import {
   RouteError,
   extractReasoningText,
   stripThinking,
+  stripThinkingPreserveTail,
   trimString
 } from "../types.js";
 import { sakiModelWantsNativeThinking } from "../model-profile.js";
@@ -211,7 +212,7 @@ export async function callOllamaAgentTurnStream(
     }
   );
   flushStreamingTextState(state, onDelta, onThinking);
-  const content = stripThinking(state.raw);
+  const content = truncated ? stripThinkingPreserveTail(state.raw) : stripThinking(state.raw);
   if (!content && !withTools) throw new RouteError("Ollama returned an empty response.", 502);
   return withTurnUsage(
     {

@@ -26,7 +26,7 @@ const completedAnswerPattern =
   /(?:已完成|已经完成|完成了|已修复|已经修好|修[好完]了|改好了|处理完|搞定|就这些|以上就是|如上|总结|结论|最终回复|可以了|请检查|请查看|here's (?:the|what)|this (?:should|will) (?:fix|work)|i(?:'ve| have) (?:finished|fixed|completed|done)|all set|done\.|fixed\.)/i;
 
 const futureToolIntentPattern =
-  /(?:\bi(?:'ll| will| am going to| need to| should)\b|\bnext\s+i(?:'ll| will)?\b|\bthen\s+i(?:'ll| will)?\b|\babout to\b|\bgoing to\b|下一步|接下来|我(?:会|将|要|需要))/i;
+  /(?:\bi(?:'ll| will| am going to| need to| should)\b|\bnext\s+i(?:'ll| will)?\b|\bthen\s+i(?:'ll| will)?\b|\babout to\b|\bgoing to\b|(?:下一步|接下来)(?!\s*(?:请|可以|你|您|需要你|需要您|建议|在面板|重启))|我(?:会|将|要|需要))/i;
 
 const actionVerbPattern =
   /(?:\b(?:read|inspect|search|run|execute|call|list|check|open|edit|modify|fix|write|create|delete|verify|test)\b|look at|读取|查看|搜索|运行|执行|调用|列出|检查|打开|编辑|修改|修复|写入|创建|删除|验证)/i;

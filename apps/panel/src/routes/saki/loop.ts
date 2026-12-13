@@ -38,15 +38,16 @@ import {
   sakiVerboseModelLogsEnabled,
   stripDsmlWrappers,
   stripThinking,
+  stripThinkingPreserveTail,
   truncateText,
   trimString,
   combinedSakiContextText
 } from "./types.js";
-import { advertisedSakiToolSchemas, isSakiReadOnlyAgentTool, normalizedAgentToolName, shouldRequestSakiApproval, assertSakiPermissionModeAllowsTool, sakiToolSchemas, toolArgs } from "./tools.js";
+import { isSakiReadOnlyAgentTool, normalizedAgentToolName, shouldRequestSakiApproval, assertSakiPermissionModeAllowsTool, sakiToolSchemas, toolArgs, toolSchemasForRuntime } from "./tools.js";
 import { callConfiguredAgentTurn } from "./providers.js";
 import { isContextOverflowError } from "./providers/common.js";
 import { webVerificationBlockReason } from "./web-policy.js";
-import { buildAgentGitNote, buildAgentPrompt, buildAgentUserTurn, buildAgentWorkspacePrefix, buildStaticAgentSystemPrompt, sakiFileToolGuidance, sakiUserQuestionGuidance } from "./prompt.js";
+import { buildAgentGitNote, buildAgentPrompt, buildAgentUserTurn, buildAgentWorkspacePrefix, buildStaticAgentSystemPrompt, priorSakiHistory, sakiFileToolGuidance, sakiUserQuestionGuidance } from "./prompt.js";
 import {
   appendAgentToolObservation,
   agentHistorySize,
@@ -292,50 +293,59 @@ const sakiToolNameAlternation = sakiToolSchemas
   .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
   .join("|");
 
-function looksLikeToolCallPayload(text: string): boolean {
-  if (looksLikeDsmlMarkup(text) || looksLikeSpecialToolToken(text)) return true;
-  const t = stripDsmlWrappers(text);
-  if (/<(?:tool_call|tool_calls|function_calls|command|invoke|function|action|call|calls)\b/i.test(t)) return true;
-  if (/"?tool_calls"?\s*:/i.test(t) || /"?toolCalls"?\s*:/i.test(t)) return true;
-  if (new RegExp(`"(?:${sakiToolNameAlternation})"\\s*:`, "i").test(t)) return true;
-  if (new RegExp(`"name"\\s*:\\s*"(?:${sakiToolNameAlternation})"`, "i").test(t)) return true;
-  return new RegExp(`<(?:command|function|action|call|tool)\\s+name=["'](?:${sakiToolNameAlternation})["']`, "i").test(t);
+const sakiCamelCaseToolNameAlternation = sakiToolSchemas
+  .filter((schema) => /[A-Z]/.test(schema.name))
+  .map((schema) => schema.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  .join("|");
+
+const toolCallXmlStartPattern = new RegExp(
+  `<(?:tool_call|tool_calls|function_calls)\\b|<(?:invoke|command|function|action|call|tool)\\s+name=["'](?:${sakiToolNameAlternation})["']`,
+  "i"
+);
+
+const toolCallJsonStartPattern = new RegExp(
+  `\\{\\s*(?:"(?:tool_calls|toolCalls)"\\s*:\\s*\\[|"(?:name|tool)"\\s*:\\s*"(?:${sakiToolNameAlternation})"\\s*,\\s*"(?:arguments|args|parameters|input)"\\s*:` +
+    (sakiCamelCaseToolNameAlternation ? `|"(?:${sakiCamelCaseToolNameAlternation})"\\s*:\\s*\\{` : "") +
+    `)`,
+  "i"
+);
+
+const specialToolTokenStartPattern = /<\|tool_call|✿FUNCTION✿|<\|tool_calls_section|<\|channel\|>[^\n]*\bto=|\[TOOL_REQUEST\]|<function\s*=/i;
+
+function stripMarkdownCodeForToolCheck(text: string): string {
+  const withoutFences = text.replace(/```[\s\S]*?```/g, " ");
+  if (!withoutFences.trim()) return text;
+  return withoutFences.replace(/`[^`\n]+`/g, " ");
 }
 
-function extractNarrationBeforeToolCall(text: string): string {
+export function looksLikeToolCallPayload(text: string): boolean {
+  if (looksLikeDsmlMarkup(text) || looksLikeSpecialToolToken(text)) return true;
+  const candidate = stripMarkdownCodeForToolCheck(stripDsmlWrappers(text));
+  if (toolCallXmlStartPattern.test(candidate)) return true;
+  return toolCallJsonStartPattern.test(candidate);
+}
+
+export function extractNarrationBeforeToolCall(text: string): string {
   const cleaned = stripThinking(text).trim();
   const dsmlIndex = dsmlMarkupStartIndex(cleaned);
-  const specialIndex = cleaned.search(/<\|tool_call|✿FUNCTION✿|<\|tool_calls_section|<\|channel\|>[^\n]*\bto=|\[TOOL_REQUEST\]|<function\s*=/i);
-  const xmlIndex = cleaned.search(/<(?:tool_call|tool_calls|function_calls|command|invoke|function|action|call|calls)\b/i);
+  const specialIndex = cleaned.search(specialToolTokenStartPattern);
+  const xmlIndex = cleaned.search(toolCallXmlStartPattern);
+  const jsonIndex = cleaned.search(toolCallJsonStartPattern);
   let cut = -1;
-  for (const idx of [dsmlIndex, specialIndex, xmlIndex]) {
+  for (const idx of [dsmlIndex, specialIndex, xmlIndex, jsonIndex]) {
     if (idx > 0 && (cut === -1 || idx < cut)) cut = idx;
   }
-  if (cut > 0) return cleaned.slice(0, cut).trim();
-  const jsonIndex = cleaned.indexOf("{");
-  if (jsonIndex > 0 && looksLikeToolCallPayload(cleaned.slice(jsonIndex))) {
-    return cleaned.slice(0, jsonIndex).trim();
-  }
+  if (cut > 0) return cleaned.slice(0, cut).replace(/```[a-zA-Z0-9_-]*\s*$/, "").trim();
   return looksLikeToolCallPayload(cleaned) ? "" : cleaned;
 }
 
-function safeAgentFinalText(text: string): string {
+export function safeAgentFinalText(text: string): string {
   const cleaned = stripThinking(text).trim();
   if (!cleaned) return "Saki \u6682\u65F6\u6CA1\u6709\u5F62\u6210\u53EF\u7528\u56DE\u590D\u3002";
   if (looksLikeToolCallPayload(cleaned)) {
     const narration = extractNarrationBeforeToolCall(cleaned);
     if (narration) return narration;
     return "\u6211\u521A\u624D\u751F\u6210\u4E86\u5DE5\u5177\u8C03\u7528\u8349\u7A3F\uFF0C\u4F46\u683C\u5F0F\u6CA1\u6709\u901A\u8FC7\u6821\u9A8C\uFF0C\u6240\u4EE5\u6CA1\u6709\u628A\u5B83\u5F53\u4F5C\u56DE\u590D\u5C55\u793A\u3002\u8BF7\u518D\u8BD5\u4E00\u6B21\uFF0C\u6211\u4F1A\u7EE7\u7EED\u7528\u5DE5\u5177\u5904\u7406\u3002";
-  }
-  const jsonStart = cleaned.indexOf("{");
-  if (jsonStart > 0) {
-    const textPart = cleaned.slice(0, jsonStart).trim();
-    if (textPart) return textPart;
-  }
-  const xmlStart = cleaned.search(/<[a-zA-Z0-9_-]+(?:\s+[^>]*)?>/);
-  if (xmlStart > 0) {
-    const textPart = cleaned.slice(0, xmlStart).trim();
-    if (textPart) return textPart;
   }
   return cleaned;
 }
@@ -684,9 +694,6 @@ export async function runSakiAgent(
     if (readOnlyToolCache.size > 100) readOnlyToolCache.delete(readOnlyToolCache.keys().next().value!);
   };
   let currentPrompt = basePrompt;
-  // Cache the serialised tool schema once per run — re-serialising on every
-  // turn for token estimation is wasteful when the schema never changes.
-  const advertisedToolSchemasJson = JSON.stringify(advertisedSakiToolSchemas());
   const modelProfile = sakiModelProfile(runtime.config.provider, runtime.config.model);
   const systemPrompt = runtime.systemPromptOverride || buildStaticAgentSystemPrompt(modelProfile);
   const questionGuidance = runtime.kind !== "watch" && runtime.toolProfile !== "research" && !systemPrompt.includes(sakiUserQuestionGuidance)
@@ -699,14 +706,27 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
   if (resume?.codingPlan) runtime.codingPlan = resume.codingPlan;
   const planArtifact = formatPlanArtifact(runtime.codingPlan);
   const review = runtime.input.agentIntent === "review" || runtime.input.agentIntent === "diff";
-  const transcriptKey = createHash("sha256").update(JSON.stringify([
-    runtime.config.provider, runtime.config.model, agentSystemPrompt, advertisedToolSchemasJson, runtime.toolProfile, review
-  ])).digest("hex");
   const prior = runtime.priorSession?.resumeState;
-  const history = runtime.input.history ?? [];
+  const computeTranscriptKey = (schemasJson: string) => createHash("sha256").update(JSON.stringify([
+    runtime.config.provider, runtime.config.model, agentSystemPrompt, schemasJson, runtime.toolProfile, review
+  ])).digest("hex");
+  // Carry forward the prior turn's advertised tool names when checking replay
+  // eligibility (under the same permission mode) so short follow-ups ("继续修复",
+  // "继续") keep the exact same tool-schema prefix and maximize cross-turn KV
+  // prompt cache reuse.
+  const currentPermissionMode = effectiveSakiAgentPermissionMode(runtime.input);
+  if (resume?.advertisedToolNames?.length && effectiveSakiAgentPermissionMode(resume.input) === currentPermissionMode) {
+    runtime.stableToolNames = [...resume.advertisedToolNames];
+  } else if (!resume && prior?.advertisedToolNames?.length && effectiveSakiAgentPermissionMode(prior.input) === currentPermissionMode) {
+    runtime.stableToolNames = [...prior.advertisedToolNames];
+  }
+  let runToolSchemas = toolSchemasForRuntime(runtime);
+  let advertisedToolSchemasJson = JSON.stringify(runToolSchemas);
+  let transcriptKey = computeTranscriptKey(advertisedToolSchemasJson);
+  const history = priorSakiHistory(runtime.input);
   const lastUserIndex = history.map(message => message.role).lastIndexOf("user");
   const lastUser = history[lastUserIndex];
-  const priorHistory = prior?.input.history ?? [];
+  const priorHistory = prior ? priorSakiHistory(prior.input) : [];
   const overlap = Math.min(priorHistory.length, Math.max(0, lastUserIndex));
   const sameHistory = priorHistory.slice(priorHistory.length - overlap).every((message, index) => {
     const current = history[lastUserIndex - overlap + index];
@@ -714,6 +734,12 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
   });
   const replay = !resume && prior?.transcriptKey === transcriptKey && sameHistory && lastUser?.content.trim() === prior.input.message.trim()
     ? prior.turnMessages : undefined;
+  if (!replay && !resume && runtime.stableToolNames) {
+    delete runtime.stableToolNames;
+    runToolSchemas = toolSchemasForRuntime(runtime);
+    advertisedToolSchemasJson = JSON.stringify(runToolSchemas);
+    transcriptKey = computeTranscriptKey(advertisedToolSchemasJson);
+  }
   const previousReads = resume?.workspaceFileReads ?? prior?.workspaceFileReads ?? [];
   runtime.workspaceFileReads = new Map(previousReads.map(saved => [
     workspaceFileWindowKey(saved.binding.instanceId, saved.path, saved.startLine, saved.lineCount), saved
@@ -727,6 +753,14 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
   const turnMessages = replay?.length
     ? [...replay, { role: "user" as const, content: buildAgentUserTurn({ ...runtime, input: { ...runtime.input, history: [] } }) }]
     : restoreAgentTurnMessages(runtime, resume);
+  if (resume && turnMessages.length > 0 && turnMessages.at(-1)?.role === "assistant" && !hasOpenAgentToolCalls(turnMessages)) {
+    // Never send a resumed conversation ending with an assistant message, which
+    // causes models to echo their earlier stop summary or providers to reject.
+    turnMessages.push({
+      role: "user",
+      content: "[Task continuation] Continue working on the user's goal from the confirmed results above. Take the next concrete step instead of repeating an earlier stop summary."
+    });
+  }
   const requestTurn = replay?.length ? turnMessages.at(-1) : turnMessages[0];
   if (!resume && requestTurn) {
     const notes = [`Current UTC date: ${new Date().toISOString().slice(0, 10)}.`, gitSummary && buildAgentGitNote(gitSummary),
@@ -745,6 +779,7 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
   runtime.agentSystemPrompt = agentSystemPrompt;
   let invalidReplies = 0;
   let truncatedReplies = 0;
+  const truncatedReplyParts: string[] = [];
   let refusedReplies = 0;
   let progressOnlyReplies = 0;
   let degenerateRetries = 0;
@@ -773,12 +808,18 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
   let toolCacheMisses = 0;
   let toolCacheInvalidations = 0;
   let totalTokensUsed = 0;
+  let compactions = 0;
+  let promptTokensTotal = 0;
+  let cachedPromptTokensTotal = 0;
+  let measuredCachePromptTokensTotal = 0;
 
   // Track the message-array length at the last compaction check so we can skip
   // the O(n) reduce inside compactAgentTurnMessages when nothing was pushed.
   let lastCompactInputLength = -1;
-  const historyTokenBudget = Math.max(800, Math.floor(agentContextWindowTokens() * 0.85)
+  const contextWindowTokens = agentContextWindowTokens(runtime.config.model, runtime.config.provider);
+  let effectiveHistoryTokenBudget = Math.max(4000, Math.floor(contextWindowTokens * 0.8)
     - countTokens(agentSystemPrompt + advertisedToolSchemasJson, runtime.config.model));
+  let effectiveHistoryCharBudget = Math.max(60000, Math.floor(effectiveHistoryTokenBudget * 3.5));
 
   const toolLoopGuard = new AgentToolLoopGuard(maxIdenticalToolExecutions);
   // History rewrites excerpt or summarize tool results. Evidence that is no
@@ -795,19 +836,25 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
     const len = turnMessages.length;
     let compacted = turnMessages;
     if (len !== lastCompactInputLength && !hasOpenAgentToolCalls(turnMessages)) {
-      compacted = compactAgentTurnMessages(turnMessages);
-      const used = countTokens(serializeTurnMessagesForPrompt({ systemPrompt: "", messages: compacted }), runtime.config.model);
-      if (used > historyTokenBudget) {
-        const target = Math.floor(agentHistorySize(compacted) * historyTokenBudget / used * 0.8);
-        compacted = compactAgentTurnMessages(compacted, Math.max(200, target));
+      compacted = compactAgentTurnMessages(turnMessages, effectiveHistoryCharBudget);
+      const historyChars = agentHistorySize(compacted);
+      // Skip expensive tiktoken encoding when char count cannot approach the token budget.
+      if (historyChars >= Math.floor(effectiveHistoryTokenBudget / 2.5)) {
+        const used = countTokens(serializeTurnMessagesForPrompt({ systemPrompt: "", messages: compacted }), runtime.config.model);
+        if (used > effectiveHistoryTokenBudget) {
+          // Pass a ceiling right below effectiveHistoryTokenBudget so
+          // compactAgentTurnMessages's 0.65 headroom brings history to ~60% of
+          // the token budget in a single pass, preserving cache hits afterwards.
+          const tokenCeilingChars = Math.floor(historyChars * (effectiveHistoryTokenBudget / used) * 0.95);
+          compacted = compactAgentTurnMessages(compacted, Math.max(1200, tokenCeilingChars));
+        }
       }
-    }
-    lastCompactInputLength = len;
-    if (compacted !== turnMessages) {
-      // The array was rewritten; invalidate so the next call re-evaluates.
-      lastCompactInputLength = -1;
-      turnMessages.splice(0, turnMessages.length, ...compacted);
-      syncGuardWithVisibleHistory();
+      if (compacted !== turnMessages) {
+        compactions += 1;
+        turnMessages.splice(0, turnMessages.length, ...compacted);
+        syncGuardWithVisibleHistory();
+      }
+      lastCompactInputLength = turnMessages.length;
     }
     runtime.turnMessages = turnMessages;
     currentPrompt = serializeTurnMessagesForPrompt({
@@ -842,6 +889,7 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
     turnMessages: [...turnMessages],
     readOnlyToolCache: [...readOnlyToolCache.entries()].slice(-100),
     workspaceFileReads: [...runtime.workspaceFileReads!.values()],
+    advertisedToolNames: runToolSchemas.map(schema => schema.name),
     ...(uncertainToolSignatures.size ? { uncertainToolSignatures: [...uncertainToolSignatures] } : {}),
     editRequested,
     ...((runtime.taskId ?? resume?.taskId) ? { taskId: (runtime.taskId ?? resume?.taskId)! } : {}),
@@ -1073,14 +1121,33 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
     // phase. Already accepted instructions remain in the resume record.
     if (runtime.taskId && !runtime.subagentRole) sealSakiTaskSteers(runtime.taskId);
     acceptPendingSteers();
-    logSakiModelEvent("agent.run.finish", { reason, durationMs: Date.now() - runStartedAt, loopsUsed,
-      toolExecutions, toolCacheHits, toolCacheMisses, toolCacheInvalidations, totalTokensUsed, checkpointDirty });
+    logSakiModelEvent("agent.run.finish", {
+      reason,
+      durationMs: Date.now() - runStartedAt,
+      loopsUsed,
+      toolExecutions,
+      toolCacheHits,
+      toolCacheMisses,
+      toolCacheInvalidations,
+      compactions,
+      historyTokenBudget: effectiveHistoryTokenBudget,
+      totalTokensUsed,
+      ...(promptTokensTotal > 0 ? { promptTokensTotal } : {}),
+      ...(measuredCachePromptTokensTotal > 0 ? {
+        cachedPromptTokensTotal,
+        cacheHitRate: Number((cachedPromptTokensTotal / measuredCachePromptTokensTotal).toFixed(4))
+      } : {}),
+      checkpointDirty
+    });
     try {
       const currentResumeState = createResumeState();
+      const latestSchemas = toolSchemasForRuntime(runtime);
+      const latestSchemasJson = JSON.stringify(latestSchemas);
+      currentResumeState.advertisedToolNames = latestSchemas.map(schema => schema.name);
       if (reason !== "pending_approval" && reason !== "pending_input") currentResumeState.turnMessages = closeInterruptedToolCalls(turnMessages);
       if (!runtime.externalReadPerformed && !abortSignal?.aborted && ["natural", "respond_tool"].includes(reason)) {
         currentResumeState.turnMessages?.push({ role: "assistant", content: message });
-        currentResumeState.transcriptKey = transcriptKey;
+        currentResumeState.transcriptKey = computeTranscriptKey(latestSchemasJson);
       }
       await persistProgress(message, currentResumeState);
     } catch (error) {
@@ -1401,7 +1468,7 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
       } else if (obsLower.includes("enoent") || obsLower.includes("not found")) {
         appendAgentScratchpad(`\n[Self-Healing Guidance]: File not found. Use findFiles to locate the exact path before attempting further operations.\n`);
       } else if (obsLower.includes("permission") || obsLower.includes("safety") || obsLower.includes("instance not found")) {
-        appendAgentScratchpad("If the error is caused by missing permission, blocked safety policy, or missing active instance, stop and respond with a concise explanation. Otherwise adjust your plan and continue.\n");
+        appendAgentScratchpad("Do not retry or bypass a missing permission, blocked safety policy, or missing active instance. If another allowed, safe approach can still solve the user request without bypassing the restriction, continue with that; otherwise stop and respond with a concise explanation of the blocker.\n");
       }
     } else if (fileEditTools.has(toolName)) {
       for (const editedPath of editedPathsFromTool(toolName, args)) failedAttemptsByTarget.delete(editedPath);
@@ -1495,6 +1562,13 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
     try {
       turn = await callAgentTurnWithAbort(currentPrompt, thinkStepId);
       contextOverflowRecoveries = 0;
+      if (turn.modelUsage) {
+        promptTokensTotal += turn.modelUsage.promptTokens;
+        if (turn.modelUsage.cachedPromptTokens !== undefined) {
+          cachedPromptTokensTotal += turn.modelUsage.cachedPromptTokens;
+          measuredCachePromptTokensTotal += turn.modelUsage.promptTokens;
+        }
+      }
       totalTokensUsed += billedAgentTurnTokens(runtime.config.model, currentPrompt, turn, advertisedToolSchemasJson);
       emitSakiWorkflow(events, {
         id: thinkStepId,
@@ -1519,9 +1593,13 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
         const keepRecent = Math.min(maxAgentRecentScratchpadEntries, 6);
         const dropped = Math.max(0, agentScratchpadEntries.length - keepRecent);
         if (dropped > 0) agentScratchpadEntries.splice(0, dropped);
-        const historyChars = JSON.stringify(turnMessages).length;
-        const compactedMessages = compactAgentTurnMessages(turnMessages, Math.min(20000, Math.max(2000, Math.floor(historyChars / 2))));
+        const historyChars = agentHistorySize(turnMessages);
+        effectiveHistoryTokenBudget = Math.max(4000, Math.floor(effectiveHistoryTokenBudget * 0.6));
+        effectiveHistoryCharBudget = Math.max(16000, Math.min(effectiveHistoryCharBudget, Math.floor(historyChars * 0.75)));
+        const compactedMessages = compactAgentTurnMessages(turnMessages, Math.max(4000, Math.floor(historyChars * 0.55)));
+        if (compactedMessages !== turnMessages) compactions += 1;
         turnMessages.splice(0, turnMessages.length, ...compactedMessages);
+        lastCompactInputLength = -1;
         rebuildCurrentPrompt();
         appendAgentScratchpad(
           "\n[Context overflow recovery]: The request exceeded the model context window. Older working notes were dropped. Continue from the recent observations below; re-read files only when strictly necessary.\n"
@@ -1579,6 +1657,22 @@ ${runtime.config.searchEnabled ? "Web search and public-page browsing are availa
     }
     refusedReplies = 0;
     if (turn.truncated) {
+      const truncatedProse = stripThinkingPreserveTail(stripDsmlWrappers(turn.content));
+      const isPlainTextTruncation = turn.toolCalls.length === 0 && Boolean(truncatedProse.trim()) && !looksLikeToolCallPayload(truncatedProse);
+      if (isPlainTextTruncation) {
+        truncatedReplyParts.push(truncatedProse);
+        if (truncatedReplies++ >= 2) {
+          const combined = truncatedReplyParts.join("").trim();
+          truncatedReplyParts.length = 0;
+          return finishAgentResponse("natural", combined);
+        }
+        turnMessages.push({ role: "assistant", content: truncatedProse, ...(turn.assistantState ? { assistantState: turn.assistantState } : {}) });
+        rebuildCurrentPrompt();
+        emitSakiWorkflow(events, { id: randomUUID(), stage: "retry", status: "running", message: "回复达到单次输出上限，正在自动续写剩余内容。" });
+        appendAgentScratchpad("\n[Output truncated]: Your previous reply reached the output token limit before finishing. Continue directly from where you stopped without repeating already-written text.\n");
+        continue;
+      }
+      truncatedReplyParts.length = 0;
       if (truncatedReplies++ >= 2) return finishAgentResponse("invalid_output", "模型连续触及输出 token 上限，已阻止本轮不完整的工具调用写入。已保存此前进度，可重试继续。");
       emitSakiWorkflow(events, { id: randomUUID(), stage: "retry", status: "running", message: "模型输出达到 token 上限，正在改用较小补丁或分块写入重试。" });
       appendAgentScratchpad("\n[Output truncated]: Your previous generation reached the output token limit. NONE of its tool calls were executed. Keep the full task scope, but send fewer calls per turn and smaller targeted patches. For a large new file, create the first complete chunk with writeFile, then append subsequent chunks with append=true. Do not repeat the same oversized output.\n");
@@ -1658,14 +1752,25 @@ IMPORTANT: ${sakiFileToolGuidance}\nPrevious output:\n${turn.content.slice(0, 12
         continue;
       }
 
-      const finalMessage = safeAgentFinalText(turn.content);
-      if (shouldRetry) return finishAgentResponse("invalid_output", "模型未生成有效的回复或工具调用，已保存进度，可重试继续。");
+      if (shouldRetry) {
+        if (truncatedReplyParts.length && !cleaned) {
+          const combined = truncatedReplyParts.join("");
+          truncatedReplyParts.length = 0;
+          return finishAgentResponse("natural", combined);
+        }
+        truncatedReplyParts.length = 0;
+        return finishAgentResponse("invalid_output", "模型未生成有效的回复或工具调用，已保存进度，可重试继续。");
+      }
+      const finalFragment = safeAgentFinalText(turn.content);
+      const finalMessage = truncatedReplyParts.length ? `${truncatedReplyParts.join("")}${finalFragment}` : finalFragment;
+      truncatedReplyParts.length = 0;
       const correction = completionBlockReason(finalMessage);
       if (correction && retryCompletion(correction)) continue;
       if (correction || progressOnlyToolIntent) return finishAgentResponse("incomplete", `任务尚未完成，已保存进度，可重试继续。\n\n${finalMessage}`);
       return finishAgentResponse("natural", finalMessage);
     }
 
+    truncatedReplyParts.length = 0;
     invalidReplies = 0;
     progressOnlyReplies = 0;
     const visibleAssistantText = stripThinking(turn.content).trim();
